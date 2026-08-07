@@ -10,9 +10,11 @@ requires-python = ">=3.14"
 dependencies = [
     "croniter>=6.2.4",
     "discord-py>=2.7.1",
+    "grpcio>=1.83.0",
     "httpx2>=2.16.0",
     "mcp>=2.3.0",
     "peewee>=4.2.2",
+    "protobuf>=7.35.1",
     "tenacity>=9.1.4",
 ]
 
@@ -34,9 +36,14 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "grpcio-tools>=1.83.0",
     "pytest>=9.1.1",
     "ruff>=0.15.22",
 ]
+
+[tool.ruff]
+# Generated gRPC stubs; regenerate with kiri.transports.photon.generate, never edit.
+extend-exclude = ["src/kiri/transports/photon/v1"]
 
 [tool.ruff.lint]
 # Lint and sort imports only -- `ruff format` is deliberately not used, so nothing
@@ -45,5 +52,6 @@ extend-select = ["I"]
 
 [tool.basedpyright]
 typeCheckingMode = "standard"
+exclude = ["src/kiri/transports/photon/v1"]
 # peewee's inner-Meta idiom trips this on every model
 reportIncompatibleVariableOverride = false

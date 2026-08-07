@@ -35,6 +35,8 @@ Three things are required: a provider api key, a Discord bot token, and your Dis
 
 For the bot: create one in the [Discord developer portal](https://discord.com/developers/applications), you will need the **Message Content Intent**.
 
+To talk to Kiri over **iMessage** instead, set `[transport] name = "photon"` and fill `[transport.photon]` with a Photon project id/secret and your `owner_handle` (see `kiri.example.toml`). `name = "discord,photon"` runs both surfaces from one process — one brain and memory, but each surface keeps its own conversation; ask Kiri to jot state to memory on one side and pick it up on the other. The gRPC stubs under `src/kiri/transports/photon/v1/` are generated from the vendored `proto/`; regenerate them with `uv run python -m kiri.transports.photon.generate` (needs the `grpcio-tools` dev dependency) after updating the protos.
+
 Scheduled jobs only fire while Kiri is running, so recommended to use systemd (or Docker!) I've provided a systemd service at `deploy/kiri.service` and a `Dockerfile` — add the CLIs you want Kiri to have to its apt-get layer.
 
 ## Extending Kiri

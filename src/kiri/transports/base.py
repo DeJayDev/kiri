@@ -31,3 +31,17 @@ class Inbound:
     quote: str | None = None
     # Paths of other attachments, already saved to disk.
     files: list | None = None
+
+
+def pick(answer, options, multi_select):
+    # Map a numbered reply to option labels for text transports that render an ask
+    # as a numbered list. None when it isn't a clean pick, so the caller falls back
+    # to the raw text.
+    numbers = answer.split(",") if multi_select else [answer]
+    labels = []
+    for number in numbers:
+        number = number.strip()
+        if not number.isdigit() or not 1 <= int(number) <= len(options):
+            return None
+        labels.append(options[int(number) - 1]["label"])
+    return ", ".join(labels)

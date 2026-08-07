@@ -85,6 +85,15 @@ OWNER_ID = int(_get("KIRI_OWNER_ID", 0, "discord", "owner_id") or 0)
 # zone: a server is often UTC while its owner is not.
 TIMEZONE = _get("KIRI_TIMEZONE", "UTC", "timezone")
 
+# Photon iMessage transport. Project credentials issue the gRPC LightAuth token;
+# owner_handle is the E.164 phone or email Kiri talks to and the only sender it
+# answers.
+PHOTON_PROJECT_ID = _get("PHOTON_PROJECT_ID", None, "transport", "photon", "spectrum_project_id")
+PHOTON_PROJECT_SECRET = _get(
+    "PHOTON_PROJECT_SECRET", None, "transport", "photon", "spectrum_project_secret"
+)
+PHOTON_OWNER_HANDLE = _get("PHOTON_OWNER_HANDLE", None, "transport", "photon", "owner_handle")
+
 EXA_API_KEY = _get("EXA_API_KEY", None, "web", "exa_api_key")
 
 # Speech-to-text for Discord voice messages, run on-device (no per-use cost).
@@ -135,12 +144,13 @@ def require():
         if gap:
             missing.append(gap)
 
-    if TRANSPORT not in transports.TRANSPORTS:
-        known = ", ".join(sorted(transports.TRANSPORTS))
-        raise SystemExit(f"unknown transport '{TRANSPORT}' (use: {known})")
-    gap = transports.TRANSPORTS[TRANSPORT].missing()
-    if gap:
-        missing.append(gap)
+    for name in transports.names(TRANSPORT):
+        if name not in transports.TRANSPORTS:
+            known = ", ".join(sorted(transports.TRANSPORTS))
+            raise SystemExit(f"unknown transport '{name}' (use: {known})")
+        gap = transports.TRANSPORTS[name].missing()
+        if gap:
+            missing.append(gap)
 
     if missing:
         raise SystemExit(f"missing required config: {', '.join(missing)}")

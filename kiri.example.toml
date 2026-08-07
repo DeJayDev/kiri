@@ -6,8 +6,19 @@
 timezone = "UTC"
 
 [transport]
-# discord | terminal
+# discord | photon | terminal, or "discord,photon" to run both surfaces from one
+# process -- one brain, separate conversations per surface.
 name = "discord"
+
+# iMessage over Photon's Spectrum gRPC gateway (transport name = "photon").
+# project id + secret come from the dashboard (app.photon.codes) or
+# `photon projects show`; they issue the gRPC LightAuth token. owner_handle is the
+# E.164 phone (+15551234567) or email Kiri talks to -- and the only sender it
+# answers, the way owner_id gates Discord.
+[transport.photon]
+# spectrum_project_id = ""
+# spectrum_project_secret = ""
+# owner_handle = ""
 
 [model]
 # anthropic | openrouter | openai | xai

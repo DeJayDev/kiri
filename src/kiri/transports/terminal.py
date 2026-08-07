@@ -2,20 +2,9 @@ import asyncio
 import sys
 from contextlib import asynccontextmanager
 
-from kiri.transports.base import Inbound, Transport
+from kiri.transports.base import Inbound, Transport, pick
 
 _CHANNEL = 0
-
-
-def _picked(answer, options, multi_select):
-    numbers = answer.split(",") if multi_select else [answer]
-    labels = []
-    for number in numbers:
-        number = number.strip()
-        if not number.isdigit() or not 1 <= int(number) <= len(options):
-            return None
-        labels.append(options[int(number) - 1]["label"])
-    return ", ".join(labels)
 
 
 class Terminal(Transport):
@@ -64,7 +53,7 @@ class Terminal(Transport):
         # Safe to read stdin here: run() awaits the turn before prompting again,
         # so nothing else is reading.
         answer = (await asyncio.to_thread(input, "\n? ")).strip()
-        return _picked(answer, options, multi_select) or answer
+        return pick(answer, options, multi_select) or answer
 
     @asynccontextmanager
     async def typing(self, channel_id):
