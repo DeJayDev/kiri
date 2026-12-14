@@ -4,6 +4,7 @@ import re
 from kiri import resume, spans, stt
 from kiri.auth.login import login
 from kiri.engine import conversation
+from kiri.engine.agent import Steering
 from kiri.engine.providers.base import AuthRequired
 from kiri.scheduling import events
 from kiri.skills import catalog
@@ -80,6 +81,7 @@ class Dispatcher:
         self.mcp_tools = mcp_tools
         self.tasks = {}
         self.pending = {}
+        self.steering = {}
         self.stopped = set()
         # Detached runs in flight (jobs, events, background tasks): task -> its db.Run row.
         self.background = {}
@@ -100,8 +102,12 @@ class Dispatcher:
         # Enqueued here and nowhere else. If _drain also appended, a second message
         # arriving before the drain task's first step would land in the queue ahead
         # of the first, and get answered first.
-        self.pending.setdefault(channel, []).append(inbound)
+        queue = self.pending.setdefault(channel, [])
+        queue.append(inbound)
         if running and not running.done():
+            steering = self.steering.get(channel)
+            if steering and not any(_is_command(message) for message in queue):
+                steering.nudge()
             return None
 
         task = asyncio.create_task(self._drain(channel))
@@ -257,9 +263,13 @@ class Dispatcher:
         async def persist():
             self.sessions.save(session)
 
-        return await conversation.run_turn(
-            session, text, self.store, self.mcp_tools, self.transport, images, nudges, persist
-        )
+        steering = self.steering[session.channel_id] = Steering()
+        try:
+            return await conversation.run_turn(
+                session, text, self.store, self.mcp_tools, self.transport, images, nudges, persist, steering
+            )
+        finally:
+            self.steering.pop(session.channel_id)
 
     async def _drain_nudges(self, channel):
         # Messages the owner sent while this turn was running. on_message left them

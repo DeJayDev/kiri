@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from kiri import config
 from kiri.engine import agent
 from kiri.engine.context import Session
 from kiri.tools.reload import Restart
@@ -149,6 +150,104 @@ def test_a_nudge_mid_tool_loop_rides_in_on_the_tool_result(monkeypatch):
         {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
         {"type": "text", "text": "also check the weather"},
     ]
+
+
+def test_steering_after_a_tool_keeps_the_completed_result_and_its_nudge(monkeypatch):
+    session = Session(1, "base")
+    steering = agent.Steering()
+    tool_started, release_tool = asyncio.Event(), asyncio.Event()
+    query_started, query_cancelled = asyncio.Event(), asyncio.Event()
+    requests, pending = [], []
+
+    class Registry(_Registry):
+        async def run(self, name, args):
+            tool_started.set()
+            await release_tool.wait()
+            return "ok"
+
+    async def complete(system, messages, schemas):
+        requests.append(messages[-1]["content"])
+        if len(requests) == 1:
+            return _reply([{"type": "tool_use", "id": "t1", "name": "shell", "input": {}}], "tool_use")
+        if len(requests) == 2:
+            query_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                query_cancelled.set()
+                raise
+        assert query_cancelled.is_set()
+        return _reply([{"type": "text", "text": "done"}], "end_turn")
+
+    async def nudges():
+        return pending.pop(0) if pending else ("", None)
+
+    monkeypatch.setattr(agent.llm, "complete", complete)
+
+    async def go():
+        task = asyncio.create_task(agent.run(session, "run it", Registry(), _noop, nudges=nudges, steering=steering))
+        await asyncio.wait_for(tool_started.wait(), 1)
+        pending.append(("sent during the tool", None))
+        steering.nudge()
+        release_tool.set()
+        await asyncio.wait_for(query_started.wait(), 1)
+        pending.append(("", [("image/png", b"PNG")]))
+        steering.nudge()
+        assert await asyncio.wait_for(task, 1) == "done"
+
+    asyncio.run(go())
+    assert [message["role"] for message in session.messages] == ["user", "assistant", "user", "assistant"]
+    assert requests[1] == [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+        {"type": "text", "text": "sent during the tool"},
+    ]
+    assert requests[2] == [
+        *requests[1],
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "UE5H"}},
+    ]
+
+
+def test_a_nudge_during_compaction_waits_for_the_summary_then_steers(monkeypatch):
+    monkeypatch.setattr(config, "KEEP_RECENT", 1)
+    monkeypatch.setattr(config, "COMPACT_AT", 0.5)
+    monkeypatch.setattr(config, "MODEL_CONTEXT", 100)
+    session = Session(1, "base")
+    session.append_user("earlier question")
+    session.append_assistant([{"type": "text", "text": "earlier answer"}])
+    session.last_input_tokens = 90
+    steering = agent.Steering()
+    summarizing, release_summary = asyncio.Event(), asyncio.Event()
+    pending, requests = [], []
+
+    async def summarize(system, messages, model=None):
+        summarizing.set()
+        await release_summary.wait()
+        return _reply([{"type": "text", "text": "brief"}], "end_turn")
+
+    async def complete(system, messages, schemas):
+        assert system[-1].endswith("brief")
+        requests.append(messages[-1]["content"])
+        return _reply([{"type": "text", "text": "done"}], "end_turn")
+
+    async def nudges():
+        return pending.pop(0) if pending else ("", None)
+
+    monkeypatch.setattr(agent.llm, "summarize", summarize)
+    monkeypatch.setattr(agent.llm, "complete", complete)
+
+    async def go():
+        task = asyncio.create_task(agent.run(session, "hi", _Registry(), _noop, nudges=nudges, steering=steering))
+        await asyncio.wait_for(summarizing.wait(), 1)
+        pending.append(("sent during compaction", None))
+        steering.nudge()
+        assert not requests
+        release_summary.set()
+        assert await asyncio.wait_for(task, 1) == "done"
+
+    asyncio.run(go())
+    assert len(requests) == 1
+    assert requests[0].startswith("hi\n\n")
+    assert requests[0].endswith("\n\nsent during compaction")
 
 
 def test_a_nudge_as_the_turn_ends_keeps_it_going(monkeypatch):

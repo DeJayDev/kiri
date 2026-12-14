@@ -4,6 +4,19 @@ from kiri.engine import llm
 from kiri.tools.reload import Restart
 
 
+class Steering:
+    def __init__(self):
+        self.pending = False
+        self.completion = None
+
+    def nudge(self):
+        if self.pending:
+            return
+        self.pending = True
+        if self.completion is not None:
+            self.completion.cancel()
+
+
 def _fail_on_early_stop(data):
     # Without this a reply cut off at the output cap reaches the owner looking
     # complete, and a refusal arrives as "(no output)".
@@ -14,14 +27,15 @@ def _fail_on_early_stop(data):
         raise RuntimeError(f"the model refused to answer: {data.get('stop_details') or 'no reason given'}")
 
 
-async def run(session, user_text, registry, notify, images=None, nudges=None, persist=None):
+async def run(session, user_text, registry, notify, images=None, nudges=None, persist=None, steering=None):
     if user_text is None:
         session.seal_dangling_tools()
     else:
         session.append_user(user_text, images)
 
     async def take_nudges():
-        # Owner messages that arrived mid-turn, drained once per loop step.
+        if steering:
+            steering.pending = False
         if not nudges:
             return "", None
         return await nudges()
@@ -29,13 +43,30 @@ async def run(session, user_text, registry, notify, images=None, nudges=None, pe
     while True:
         # Before every request, so both tool loops and pure chat stay bounded.
         await session.maybe_compact()
+        while steering and steering.pending:
+            text, imgs = await take_nudges()
+            session.append_nudge(text, imgs)
         # Checkpoint here and only here: the session always ends on a clean
         # boundary at loop top (never a half-emitted tool call), so a crash or a
         # process cutover mid-turn resumes from the last request instead of losing
         # the whole turn back to its last completed one.
         if persist:
             await persist()
-        data = await llm.complete(session.system(), session.messages, registry.schemas())
+        if steering and steering.pending:
+            continue
+        completion = llm.complete(session.system(), session.messages, registry.schemas())
+        if steering:
+            steering.completion = asyncio.create_task(completion)
+            try:
+                data = await steering.completion
+            except asyncio.CancelledError:
+                if not steering.pending or asyncio.current_task().cancelling():
+                    raise
+                continue
+            finally:
+                steering.completion = None
+        else:
+            data = await completion
         _fail_on_early_stop(data)
         session.record_usage(data.get("usage", {}))
 

@@ -84,12 +84,21 @@ class Session:
         self.messages.append({"role": "assistant", "content": content})
 
     def append_nudge(self, text, images=None):
-        # A message the owner sent mid-turn. Only called after an assistant text
-        # turn, so it keeps role alternation valid; the tool-loop path folds nudges
-        # into the tool_result message instead.
         blocks = self._blocks(text, images)
-        if blocks:
+        if not blocks:
+            return
+        if not self.messages or self.messages[-1]["role"] != "user":
             self.messages.append({"role": "user", "content": blocks})
+            return
+
+        last = self.messages[-1]
+        content = last["content"]
+        if isinstance(content, str):
+            if not images:
+                last["content"] = f"{content}\n\n{text}"
+                return
+            content = [{"type": "text", "text": content}]
+        last["content"] = [*content, *blocks]
 
     def append_tool_results(self, results, text="", images=None):
         self.messages.append({"role": "user", "content": [*results, *self._blocks(text, images)]})

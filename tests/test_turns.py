@@ -1,12 +1,16 @@
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager
 
+import httpx2
 import pytest
 
-from kiri import config, db, turns
+from kiri import config, db, http, turns
+from kiri.engine import llm
 from kiri.engine.context import Session
 from kiri.engine.providers.base import AuthRequired
+from kiri.engine.providers.openai import OpenAI
 from kiri.scheduling import events
 from kiri.tools.reload import Restart
 from kiri.transports.base import Inbound
@@ -140,6 +144,117 @@ def test_a_message_mid_turn_queues_as_a_follow_up(rig, monkeypatch):
 
     asyncio.run(go())
     assert transport.sent == ["done: first", "done: second"]
+
+
+def test_a_message_aborts_the_post_and_steers_the_same_turn(rig, monkeypatch):
+    dispatcher, transport, sessions = rig
+    session = Session(1, "base")
+    monkeypatch.setattr(sessions, "get", lambda channel: session)
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "test")
+    monkeypatch.setattr(llm, "_chat", OpenAI())
+    monkeypatch.setattr(llm, "_sink", None)
+    started, aborted = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def post(request):
+        requests.append(json.loads(request.content)["messages"])
+        if len(requests) == 1:
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                aborted.set()
+                raise
+        assert aborted.is_set()
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "steered reply"}}]})
+
+    async def go():
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(post)) as client:
+            monkeypatch.setattr(http, "client", lambda: client)
+            task = await dispatcher.on_message(_msg("original"))
+            await asyncio.wait_for(started.wait(), 1)
+            assert await dispatcher.on_message(_msg("first change")) is None
+            assert await dispatcher.on_message(_msg("second change")) is None
+            await asyncio.wait_for(task, 1)
+
+    asyncio.run(go())
+    first, second = requests
+    assert [message["role"] for message in second] == ["system", "user"]
+    assert second[-1]["content"] == first[-1]["content"] + "\n\nfirst change\n\nsecond change"
+    assert [message["role"] for message in session.messages] == ["user", "assistant"]
+    assert transport.sent == ["steered reply"]
+    assert sessions.dropped == []
+
+
+def test_a_queued_skill_and_the_message_after_it_do_not_abort_the_query(rig, monkeypatch):
+    dispatcher, transport, sessions = rig
+    session = Session(1, "base")
+    monkeypatch.setattr(sessions, "get", lambda channel: session)
+    monkeypatch.setattr(turns.catalog, "load", lambda name: "Check the weather.")
+    started, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def complete(system, messages, schemas):
+        requests.append(messages[-1]["content"])
+        if len(requests) == 1:
+            started.set()
+            await release.wait()
+        return {"content": [{"type": "text", "text": "done"}]}
+
+    monkeypatch.setattr(llm, "complete", complete)
+
+    async def go():
+        task = await dispatcher.on_message(_msg("original"))
+        await asyncio.wait_for(started.wait(), 1)
+        await dispatcher.on_message(_msg("/weather"))
+        await dispatcher.on_message(_msg("after the skill"))
+        release.set()
+        await asyncio.wait_for(task, 1)
+
+    asyncio.run(go())
+    assert len(requests) == 3
+    assert requests[0].startswith("original\n\n")
+    assert requests[1].startswith("The owner invoked the /weather skill.")
+    assert requests[2] == [{"type": "text", "text": "after the skill"}]
+    assert transport.sent == ["done", "done", "done"]
+
+
+@pytest.mark.parametrize("command", ["stop", "/stop", "cancel", None])
+def test_stop_or_shutdown_wins_over_a_pending_steer(rig, monkeypatch, command):
+    dispatcher, transport, sessions = rig
+    session = Session(1, "base")
+    monkeypatch.setattr(sessions, "get", lambda channel: session)
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def complete(system, messages, schemas):
+        calls.append(messages[-1]["content"])
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(llm, "complete", complete)
+
+    async def go():
+        task = await dispatcher.on_message(_msg("original"))
+        await asyncio.wait_for(started.wait(), 1)
+        await dispatcher.on_message(_msg("change"))
+        if command:
+            await dispatcher.on_message(_msg(command))
+            await asyncio.wait_for(task, 1)
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+
+    asyncio.run(go())
+    assert cancelled.is_set()
+    assert len(calls) == 1
+    assert sessions.dropped == [1]
+    assert transport.sent == (["stopped."] if command else [])
 
 
 def test_mid_turn_messages_drain_as_one_nudge(rig):
