@@ -1,12 +1,25 @@
+import asyncio
 import json
 import os
 import re
 from contextlib import AsyncExitStack
+from typing import Literal
 
-from mcp import Client, StdioServerParameters
+from mcp import Client, MCPError, StdioServerParameters
+from mcp.client import ClientExtension, NotificationBinding, ResultClaim
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
-from mcp.types import ImageContent
+from mcp.types import (
+    CallToolResult,
+    ImageContent,
+    Request,
+    RequestParams,
+    Result,
+    SubscriptionFilter,
+    SubscriptionsListenRequest,
+    SubscriptionsListenRequestParams,
+    SubscriptionsListenResult,
+)
 
 from kiri.auth import credentials
 from kiri.auth import mcp as mcp_auth
@@ -46,6 +59,104 @@ def _flatten(result):
     if not images:
         return out
     return [{"type": "text", "text": out}, *images] if out else images
+
+
+class _TaskParams(RequestParams):
+    task_id: str
+
+
+class _GetTask(Request[_TaskParams, Literal["tasks/get"]]):
+    method: Literal["tasks/get"] = "tasks/get"
+    params: _TaskParams
+    name_param = "taskId"
+
+
+class _CancelTask(Request[_TaskParams, Literal["tasks/cancel"]]):
+    method: Literal["tasks/cancel"] = "tasks/cancel"
+    params: _TaskParams
+    name_param = "taskId"
+
+
+class _Task(Result):
+    task_id: str
+    status: Literal["working", "input_required", "completed", "cancelled", "failed"]
+    status_message: str | None = None
+    poll_interval_ms: int | None = None
+    result: dict | None = None
+    error: dict | None = None
+
+
+class _CreatedTask(_Task):
+    result_type: Literal["task"] = "task"
+
+
+async def _cancel_task(session, params):
+    # The owner's stop doesn't wait for the turn, but the channel stays busy until
+    # it unwinds, so a server that never answers must not hold it.
+    async with asyncio.timeout(5):
+        await session.send_request(_CancelTask(params=params), Result)
+
+
+async def _listen(session, task_id):
+    notifications = SubscriptionFilter(taskIds=[task_id])
+    request = SubscriptionsListenRequest(params=SubscriptionsListenRequestParams(notifications=notifications))
+    # A server may refuse to push; polling finishes the task without it.
+    try:
+        await session.send_request(request, SubscriptionsListenResult)
+    except MCPError:
+        return
+
+
+async def _next_state(task, pushes, session, params):
+    if task.status == "working":
+        try:
+            async with asyncio.timeout((task.poll_interval_ms or 1000) / 1000):
+                return await pushes.get()
+        except TimeoutError:
+            pass
+    return await session.send_request(_GetTask(params=params), _Task)
+
+
+class _Tasks(ClientExtension):
+    identifier = "io.modelcontextprotocol/tasks"
+
+    def __init__(self):
+        self._pushes = {}
+
+    def claims(self):
+        return [ResultClaim(result_type="task", model=_CreatedTask, resolve=self._finish)]
+
+    def notifications(self):
+        return [NotificationBinding(method="notifications/tasks", params_type=_Task, handler=self._push)]
+
+    async def _push(self, task):
+        pushes = self._pushes.get(task.task_id)
+        if pushes is None:
+            return
+        pushes.put_nowait(task)
+
+    async def _finish(self, task, ctx):
+        params = _TaskParams(task_id=task.task_id)
+        pushes = self._pushes[task.task_id] = asyncio.Queue()
+        listening = asyncio.create_task(_listen(ctx.session, task.task_id))
+        try:
+            while True:
+                task = await _next_state(task, pushes, ctx.session, params)
+                if task.status == "completed":
+                    return CallToolResult.model_validate(task.result)
+                if task.status == "failed":
+                    raise MCPError(task.error["code"], task.error["message"], task.error.get("data"))
+                if task.status == "cancelled":
+                    raise RuntimeError(f"the server cancelled the task: {task.status_message or 'no reason given'}")
+                if task.status == "input_required":
+                    await _cancel_task(ctx.session, params)
+                    raise RuntimeError("the task asked for input Kiri cannot give, so it was cancelled")
+        except asyncio.CancelledError:
+            await _cancel_task(ctx.session, params)
+            raise
+        finally:
+            listening.cancel()
+            del self._pushes[params.task_id]
 
 
 def _runner(client, tool_name):
@@ -103,7 +214,7 @@ async def load(config_path, stack):
         # to the owner instead, and its tools are absent until a reload.
         try:
             async with AsyncExitStack() as server:
-                client = await server.enter_async_context(Client(await _server(name, spec, server)))
+                client = await server.enter_async_context(Client(await _server(name, spec, server), extensions=[_Tasks()]))
                 listed = await client.list_tools()
                 started = server.pop_all()
         except Exception as exc:
